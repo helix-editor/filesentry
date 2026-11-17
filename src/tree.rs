@@ -179,7 +179,10 @@ impl FileTree {
             // A deleted node may be stale: its directory was recreated, and the
             // event saying so hasn't arrived yet.
             found => {
-                let meta = Metadata::for_path(&path).filter(|meta| meta.is_dir)?;
+                let meta = Metadata::for_path(&path)
+                    .ok()
+                    .flatten()
+                    .filter(|meta| meta.is_dir)?;
                 let id = found.unwrap_or_else(|| {
                     let parent = path.parent().and_then(|p| self.find(p.as_os_str()));
                     self.insert(path.clone(), parent, Flags::empty())
@@ -267,7 +270,10 @@ impl FileTree {
         emit: Emit,
         add_watch: &mut dyn FnMut(CanonicalPathBuf),
     ) -> Option<Vec<NodeId>> {
-        let meta = Metadata::for_path(&change.path);
+        // Without a stat there's nothing to compare, so leave the path as it is.
+        let Ok(meta) = Metadata::for_path(&change.path) else {
+            return None;
+        };
         let found = self.find(change.path.as_os_str());
         let id = match found {
             Some(id)
@@ -353,14 +359,15 @@ impl FileTree {
     }
 
     /// Marks `id` and everything below it deleted, emitting a `Delete` per file. A
-    /// root that is still a directory on disk is kept, because it is tracked whether
-    /// or not an enclosing root covers it.
+    /// root that is still a directory on disk, or can't be checked, is kept, because
+    /// it is tracked whether or not an enclosing root covers it.
     fn delete(&mut self, id: NodeId, emit: Emit) {
         let mut stack = vec![id];
         while let Some(id) = stack.pop() {
             let node = &mut self.nodes[id.idx()];
             if node.flags.contains(Flags::ROOT)
-                && Metadata::for_path(&node.path).is_some_and(|meta| meta.is_dir)
+                && Metadata::for_path(&node.path)
+                    .map_or(true, |meta| meta.is_some_and(|m| m.is_dir))
             {
                 continue;
             }
@@ -446,7 +453,16 @@ impl FileTree {
             }
             let (parent, _, quiet) = *open.last().unwrap();
             let path = CanonicalPathBuf::assert_canonicalized(entry.path());
-            let meta = Metadata::for_path(&path);
+            let Ok(meta) = Metadata::for_path(&path) else {
+                // Keep what the tree knows about an entry it can't stat.
+                if let Some(id) = self.find(path.as_os_str()) {
+                    self[id].flags.remove(Flags::MAYBE_DELETED);
+                }
+                if is_dir {
+                    walk.skip_current_dir();
+                }
+                continue;
+            };
             let id = match self.find(path.as_os_str()) {
                 Some(id) => {
                     if self[id].flags.contains(Flags::ROOT) && !self.children(parent).contains(&id)
@@ -677,7 +693,8 @@ mod tests {
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
         // the superuser can read it anyway
         let unreadable = fs::read_dir(&sub).is_err();
-        let events = crawl(&mut tree, id, &());
+        let mut events = crawl(&mut tree, id, &());
+        events.extend(apply(&mut tree, &(), &[(&sub.join("f"), false)]));
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
         if unreadable {
             assert_eq!(events, Events::new());

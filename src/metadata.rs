@@ -1,3 +1,4 @@
+use std::io;
 use std::time::SystemTime;
 
 use crate::path::CannonicalPath;
@@ -11,8 +12,10 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    /// Stats `path` without following symlinks. Returns `None` when the path is
+    /// gone or isn't a file or directory.
     #[cfg(unix)]
-    pub fn for_path(path: &CannonicalPath) -> Option<Metadata> {
+    pub fn for_path(path: &CannonicalPath) -> io::Result<Option<Metadata>> {
         use std::time::Duration;
 
         use rustix::fs::{lstat, FileType};
@@ -21,11 +24,11 @@ impl Metadata {
         let stat = match lstat(path) {
             Ok(stat) => stat,
             Err(Errno::NOTDIR | Errno::NOENT) => {
-                return None;
+                return Ok(None);
             }
             Err(err) => {
                 log::error!("failed to stat {path:?}: {err}");
-                return None;
+                return Err(err.into());
             }
         };
 
@@ -38,18 +41,18 @@ impl Metadata {
         let is_dir = match FileType::from_raw_mode(stat.st_mode) {
             FileType::RegularFile => false,
             FileType::Directory => true,
-            _ => return None,
+            _ => return Ok(None),
         };
-        Some(Metadata {
+        Ok(Some(Metadata {
             is_dir,
             mtime,
             size: stat.st_size as usize,
             inode: stat.st_ino,
-        })
+        }))
     }
 
     #[cfg(windows)]
-    pub fn for_path(path: &CannonicalPath) -> Option<Metadata> {
+    pub fn for_path(path: &CannonicalPath) -> io::Result<Option<Metadata>> {
         use std::ffi::c_void;
 
         use windows_sys::Win32::Storage::FileSystem::{
@@ -61,7 +64,9 @@ impl Metadata {
         let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
         // A single attribute query, like unix `lstat`, which doesn't open a handle
         // or follow reparse points. It returns 0 (e.g. FILE_NOT_FOUND) when the path
-        // is gone, which maps to `None` like `ENOENT`/`ENOTDIR`.
+        // is gone, which maps to `None` like `ENOENT`/`ENOTDIR`. Other errors map
+        // to `None` too, because a file deleted while still open fails with
+        // ACCESS_DENIED until its last handle closes.
         let ok = unsafe {
             GetFileAttributesExW(
                 wide.as_ptr(),
@@ -70,17 +75,17 @@ impl Metadata {
             )
         };
         if ok == 0 {
-            return None;
+            return Ok(None);
         }
         let attrs = data.dwFileAttributes;
         // Treat symlinks/junctions as unwatchable, mirroring unix `lstat` reporting
         // the link itself (a `FileType` the tree maps to `None`).
         if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return None;
+            return Ok(None);
         }
         let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
         let size = (((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64) as usize;
-        Some(Metadata {
+        Ok(Some(Metadata {
             is_dir,
             mtime: filetime_to_system_time(&data.ftLastWriteTime),
             size,
@@ -88,7 +93,7 @@ impl Metadata {
             // already delivers precise create/rename records, so the tree's
             // inode-change heuristic isn't needed here and a constant is fine.
             inode: 0,
-        })
+        }))
     }
 }
 
@@ -125,7 +130,9 @@ mod tests {
             .unwrap()
             .set_modified(mtime)
             .unwrap();
-        let meta = Metadata::for_path(&CanonicalPathBuf::assert_canonicalized(&path)).unwrap();
+        let meta = Metadata::for_path(&CanonicalPathBuf::assert_canonicalized(&path))
+            .unwrap()
+            .unwrap();
         assert_eq!(meta.mtime, mtime);
     }
 }
