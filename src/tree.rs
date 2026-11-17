@@ -232,31 +232,41 @@ impl FileTree {
     ) {
         let mut changes = changes.drain().peekable();
         while let Some(change) = changes.next() {
-            if self.apply_change(&change, filter, &mut emit, &mut add_watch) {
-                while let Some(next) = changes.next_if(|next| change.path.is_parent_of(&next.path))
-                {
-                    // The crawl already covered `next`, but its notification still
-                    // applies, because a crawl only compares metadata and the file
-                    // may have changed without a new size, inode or mtime.
-                    let next = PendingChange {
-                        crawl: false,
-                        ..next
-                    };
-                    self.apply_change(&next, filter, &mut emit, &mut add_watch);
-                }
+            let Some(reached) = self.apply_change(&change, filter, &mut emit, &mut add_watch)
+            else {
+                continue;
+            };
+            while let Some(next) = changes.next_if(|next| change.path.is_parent_of(&next.path)) {
+                // A crawl covers `next` unless it's in an inner root the crawl
+                // didn't reach, for example below a filtered directory. Its
+                // notification still applies, because a crawl only compares
+                // metadata and the file may have changed without a new size,
+                // inode or mtime.
+                let missed = self.roots.iter().any(|&root| {
+                    let path = &self[root].path;
+                    change.path.is_parent_of(path)
+                        && (*path == next.path || path.is_parent_of(&next.path))
+                        && !reached.contains(&root)
+                });
+                let next = PendingChange {
+                    crawl: next.crawl && missed,
+                    ..next
+                };
+                self.apply_change(&next, filter, &mut emit, &mut add_watch);
             }
         }
     }
 
-    /// Re-stats a changed path. Returns true if that also covered everything below
-    /// it, because the path was crawled or deleted, or isn't tracked.
+    /// Re-stats a changed path. If that also covered everything below it, because
+    /// the path was crawled or deleted or isn't tracked, returns the inner roots the
+    /// crawl reached.
     fn apply_change(
         &mut self,
         change: &PendingChange,
         filter: &dyn Filter,
         emit: Emit,
         add_watch: &mut dyn FnMut(CanonicalPathBuf),
-    ) -> bool {
+    ) -> Option<Vec<NodeId>> {
         let meta = Metadata::for_path(&change.path);
         let found = self.find(change.path.as_os_str());
         let id = match found {
@@ -270,16 +280,16 @@ impl FileTree {
                 // a watch that outlived a filter change. Only a live directory that
                 // tracks its children can start tracking a new entry.
                 let Some(meta) = &meta else {
-                    return true;
+                    return Some(Vec::new());
                 };
                 let parent = change.path.parent().and_then(|p| self.find(p.as_os_str()));
                 let Some(parent) = parent.filter(|&p| {
                     self[p].meta.is_dir() && self[p].flags.contains(Flags::WATCH_CHILDREN)
                 }) else {
-                    return true;
+                    return Some(Vec::new());
                 };
                 if filter.ignore_path(change.path.as_std_path(), Some(meta.is_dir)) {
-                    return true;
+                    return Some(Vec::new());
                 }
                 found.unwrap_or_else(|| {
                     let recursive = self[parent].flags.contains(Flags::RECURSIVE);
@@ -295,14 +305,15 @@ impl FileTree {
         let crawl = self.update(id, meta.as_ref(), true, emit) || change.crawl;
         let node = &self[id];
         match node.meta {
-            NodeMeta::Deleted => true,
+            NodeMeta::Deleted => Some(Vec::new()),
             NodeMeta::Dir if crawl && node.flags.contains(Flags::WATCH_CHILDREN) => {
-                if !filter.ignore_path(change.path.as_std_path(), Some(true)) {
-                    self.crawl_impl(id, false, filter, emit, add_watch);
+                if filter.ignore_path(change.path.as_std_path(), Some(true)) {
+                    Some(Vec::new())
+                } else {
+                    Some(self.crawl_impl(id, false, filter, emit, add_watch))
                 }
-                true
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -707,6 +718,11 @@ mod tests {
             let file = inner.join("new");
             fs::write(&file, b"x").unwrap();
             let events = apply(&mut tree, &IgnoreMid, &[(&file, true)]);
+            assert_eq!(events, [(canon(&file), EventType::Create)]);
+            // also when the enclosing root's crawl is in the same batch
+            let file = inner.join("newer");
+            fs::write(&file, b"x").unwrap();
+            let events = apply(&mut tree, &IgnoreMid, &[(&outer, true), (&inner, true)]);
             assert_eq!(events, [(canon(&file), EventType::Create)]);
         }
     }
